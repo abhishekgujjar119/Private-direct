@@ -1,0 +1,9 @@
+{
+  "name": "private-messenger",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Private two-person Instagram-DM-style messenger with auto-delete after seen",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}
