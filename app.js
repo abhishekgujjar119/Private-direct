@@ -2,29 +2,56 @@
 // Encryption: AES-GCM with a key derived from the secret code (PBKDF2).
 // The code and plaintext never leave this device; the server sees only
 // SHA-256("auth:"+code) as the room key and ciphertext messages.
+// Photos/videos: ORIGINAL bytes encrypted the same way (no downscale, no
+// recompress, no transcode — HD stays HD); mime/filename are inside the
+// encrypted payload. Logout clears all local session state + media blobs.
 'use strict';
 
 const $ = (id) => document.getElementById(id);
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-let clientId = localStorage.getItem('pm-client-id');
-if (!clientId) {
-  clientId = crypto.randomUUID();
-  localStorage.setItem('pm-client-id', clientId);
-}
-
+// Identity is derived from name+code at join (never stored): logging out
+// clears everything, and logging back in with the same name+code reclaims
+// the same member slot and your own messages stay yours. Use different
+// names for the two people.
+let clientId = '';
 let myName = '';
 let roomId = '';
 let aesKey = null;
-let partner = null;              // {clientId,name,online,typing}
+let partner = null;              // {clientId,name,online,typing,left}
 let messages = [];               // server message objects
 const plainCache = new Map();    // id -> decrypted text
+const mediaCache = new Map();    // id -> {url,blob,kind,mime,name,size,sha256,renderFailed}
+const mediaPending = new Set();  // ids currently downloading/decrypting
+const mediaFailed = new Set();   // ids whose download/decrypt failed (tap to retry)
 let deleteAfterSeenMs = 300000;
 let deleteMode = 'timed'; // 'timed' = 5 min after seen, 'immediate' = right after seen
+let maxMediaBytes = 25 * 1024 * 1024;
 let serverOffset = 0;            // serverTime - Date.now()
-let pollTimer = null;
+let timers = [];
 let lastTypingSent = 0;
+let lastRenderSig = '';
+let loggingOut = false;
+
+function stopTimers() {
+  timers.forEach(clearInterval);
+  timers = [];
+}
+function publishMediaState() {
+  const out = {};
+  for (const [id, e] of mediaCache) {
+    out[id] = { kind: e.kind, mime: e.mime, name: e.name, size: e.size, sha256: e.sha256 };
+  }
+  window.__pmMedia = out; // test/inspection hook (no secrets, no URLs)
+}
+publishMediaState();
+function dropMediaCache(id) {
+  const e = mediaCache.get(id);
+  if (e) { URL.revokeObjectURL(e.url); mediaCache.delete(id); }
+  mediaFailed.delete(id);
+  publishMediaState();
+}
 
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -72,6 +99,7 @@ async function api(path, opts = {}) {
 async function join(name, code) {
   myName = name;
   roomId = await sha256Hex('auth:' + code);
+  clientId = (await sha256Hex('client:' + code + ':' + name.trim().toLowerCase())).slice(0, 32);
   aesKey = await deriveKey(code);
   const data = await api('/api/join', {
     method: 'POST',
@@ -79,44 +107,61 @@ async function join(name, code) {
   });
   deleteAfterSeenMs = data.deleteAfterSeenMs || deleteAfterSeenMs;
   deleteMode = data.deleteMode || deleteMode;
+  if (data.maxMediaBytes) maxMediaBytes = data.maxMediaBytes;
+  if (data.pushPublicKey) pushPublicKey = data.pushPublicKey;
   lastSignalSeq = data.signalSeq || 0; // ignore stale call signals from before join
   // Keep name+code only for this tab session so refresh works;
-  // closing the tab forgets the code.
+  // closing the tab (or logging out) forgets the code.
   sessionStorage.setItem('pm-name', name);
   sessionStorage.setItem('pm-code', code);
+  localStorage.removeItem('pm-client-id'); // legacy stored identity, no longer used
+  lastRenderSig = '';
   $('loginView').hidden = true;
   $('appView').hidden = false;
   $('myNameLabel').textContent = name.toLowerCase().replace(/\s+/g, '_');
   if (window.innerWidth < 768) document.body.classList.remove('show-chat');
   await poll();
-  if (!pollTimer) {
-    pollTimer = setInterval(poll, 1000);
-    setInterval(renderMeta, 1000); // countdown ticking
-    setInterval(pollSignals, 300); // call signaling (invite/SDP/ICE)
-  }
+  stopTimers();
+  timers = [
+    setInterval(poll, 1000),
+    setInterval(renderMeta, 1000), // countdown ticking
+    setInterval(pollSignals, 300), // call signaling (invite/SDP/ICE)
+  ];
+  initPush(); // service worker + re-register call notifications if allowed
 }
 
 async function poll() {
+  if (!roomId || loggingOut) return;
   try {
     const data = await api(`/api/state?room=${roomId}&client=${clientId}`);
+    if (!roomId) return; // logged out while polling
     serverOffset = data.serverTime - Date.now();
     deleteAfterSeenMs = data.deleteAfterSeenMs;
     deleteMode = data.deleteMode || deleteMode;
-    partner = data.members.find((m) => m.clientId !== clientId) || null;
+    if (data.maxMediaBytes) maxMediaBytes = data.maxMediaBytes;
+    const others = data.members.filter((m) => m.clientId !== clientId);
+    partner = others.find((m) => !m.left) || others[0] || null;
     const deleted = new Set(data.deletedIds);
-    for (const id of deleted) plainCache.delete(id);
+    for (const id of deleted) { plainCache.delete(id); dropMediaCache(id); }
     messages = data.messages;
     await render();
     markSeen();
   } catch (e) {
-    $('partnerStatus').textContent = 'Connection lost — retrying…';
+    if (roomId) $('partnerStatus').textContent = 'Connection lost — retrying…';
   }
 }
 
 function markSeen() {
+  if (!roomId || loggingOut) return;
   if (document.visibilityState !== 'visible') return;
   if (window.innerWidth < 768 && !document.body.classList.contains('show-chat')) return;
-  const unseen = messages.filter((m) => m.sender !== clientId && !m.seenAt).map((m) => m.id);
+  // "Seen" = rendered in the open conversation. For media that means
+  // downloaded + decrypted + shown, so immediate-delete can never wipe a
+  // large photo/video before it has even arrived.
+  const unseen = messages
+    .filter((m) => m.sender !== clientId && !m.seenAt &&
+      (m.kind !== 'media' || mediaCache.has(m.id)))
+    .map((m) => m.id);
   if (unseen.length) {
     api('/api/seen', { method: 'POST', body: JSON.stringify({ room: roomId, clientId, ids: unseen }) })
       .then(() => poll()).catch(() => {});
@@ -134,28 +179,78 @@ const initials = (name) => (name || '?').trim().charAt(0) || '?';
 
 async function render() {
   const now = Date.now() + serverOffset;
-  // Header + list
+  // Header + list (cheap; updated every poll)
   const pName = partner ? partner.name : 'Waiting for the other person…';
   $('partnerName').textContent = pName;
   $('listPartnerName').textContent = pName;
   $('chatAvatar').textContent = initials(partner && partner.name);
   $('listAvatar').textContent = initials(partner && partner.name);
   $('typingAvatar').textContent = initials(partner && partner.name);
-  $('partnerStatus').textContent = !partner ? 'Share your secret code'
+  const statusText = !partner ? 'Share your secret code'
+    : partner.left ? 'Logged out'
     : partner.typing ? 'typing…'
     : partner.online ? 'Active now' : 'Active recently';
+  $('partnerStatus').textContent = statusText;
   $('listDot').hidden = !(partner && partner.online);
   $('typingRow').hidden = !(partner && partner.typing);
   $('modeTimed').classList.toggle('active', deleteMode === 'timed');
   $('modeImmediate').classList.toggle('active', deleteMode === 'immediate');
   $('listModeNote').textContent = deleteMode === 'immediate'
     ? 'Auto-delete: immediately after seen' : 'Auto-delete: 5 minutes after seen';
+  if (!$('infoSheet').hidden) updateInfoSheet(statusText);
 
   // Drop locally-expired messages even before the next poll confirms.
   const visible = messages.filter((m) => !(m.deleteAt && now >= m.deleteAt));
+  for (const m of messages) {
+    if (m.kind === 'media' && m.deleteAt && now >= m.deleteAt) dropMediaCache(m.id);
+  }
+
+  // List preview
+  const last = visible[visible.length - 1];
+  if (!last) {
+    $('listPreview').textContent = partner ? 'Say hello 👋' : 'Share your secret code to start';
+  } else if (last.kind === 'media') {
+    const e = mediaCache.get(last.id);
+    const label = e ? (e.kind === 'video' ? '🎥 Video' : '📷 Photo') : '📎 Photo/Video';
+    $('listPreview').textContent = `${last.sender === clientId ? 'You: ' : ''}${label} · ${fmtTime(last.ts)}`;
+  } else {
+    $('listPreview').textContent =
+      `${last.sender === clientId ? 'You: ' : ''}${await decryptText(last)} · ${fmtTime(last.ts)}`;
+  }
+
+  // Seen/countdown meta for last own message (updated in place so a
+  // playing video is never rebuilt by the 1s poll).
+  const lastOwn = [...visible].reverse().find((m) => m.sender === clientId) || null;
+  const metaEl = $('seenMeta');
+  if (metaEl && lastOwn && metaEl.dataset.forId === lastOwn.id) {
+    metaEl.dataset.deleteAt = lastOwn.deleteAt || '';
+    metaEl.dataset.seenAt = lastOwn.seenAt || '';
+    renderMeta();
+  }
+
+  // Rebuild bubbles only when something visible actually changed.
+  // (seenAt/deleteAt changes are handled via meta above; expiry changes
+  // the visible id list, which is in the signature.)
+  const sig = [
+    partner ? partner.name : '', deleteMode, deleteAfterSeenMs,
+    ...visible.map((m) => {
+      if (m.kind !== 'media') return `${m.id}:${m.sender}:text`;
+      const e = mediaCache.get(m.id);
+      const st = e ? `${e.kind}${e.renderFailed ? '-file' : ''}`
+        : mediaFailed.has(m.id) ? 'failed' : 'loading';
+      return `${m.id}:${m.sender}:media:${st}`;
+    }),
+  ].join('|');
+  if (sig === lastRenderSig) return;
+  lastRenderSig = sig;
 
   const box = $('messages');
   const wasNearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+  // Preserve playing media elements across rebuilds where possible.
+  const preserved = new Map();
+  box.querySelectorAll('video.media-video, img.media-img').forEach((el) => {
+    if (el.dataset.mid) preserved.set(el.dataset.mid, el);
+  });
   box.innerHTML = '';
 
   if (!visible.length) {
@@ -174,11 +269,9 @@ async function render() {
     box.appendChild(sep);
   }
 
-  let lastOwn = null;
   for (let i = 0; i < visible.length; i++) {
     const m = visible[i];
     const own = m.sender === clientId;
-    if (own) lastOwn = m;
     const prev = visible[i - 1];
     const groupStart = !prev || prev.sender !== m.sender || m.ts - prev.ts > 5 * 60000;
     const row = document.createElement('div');
@@ -192,30 +285,159 @@ async function render() {
       row.appendChild(av);
     }
     const bubble = document.createElement('div');
-    bubble.className = 'bubble';
-    bubble.textContent = await decryptText(m);
+    if (m.kind === 'media') {
+      bubble.className = 'bubble media-bubble';
+      fillMediaBubble(bubble, m, preserved.get(m.id));
+    } else {
+      bubble.className = 'bubble';
+      bubble.textContent = await decryptText(m);
+    }
     row.appendChild(bubble);
     box.appendChild(row);
   }
 
-  // Seen / countdown meta under the last own message
   if (lastOwn) {
     const meta = document.createElement('div');
     meta.className = 'msg-meta own';
     meta.id = 'seenMeta';
+    meta.dataset.forId = lastOwn.id;
     meta.dataset.deleteAt = lastOwn.deleteAt || '';
     meta.dataset.seenAt = lastOwn.seenAt || '';
     box.appendChild(meta);
   }
   renderMeta();
-
-  // List preview
-  const last = visible[visible.length - 1];
-  $('listPreview').textContent = last
-    ? `${last.sender === clientId ? 'You: ' : ''}${await decryptText(last)} · ${fmtTime(last.ts)}`
-    : (partner ? 'Say hello 👋' : 'Share your secret code to start');
-
   if (wasNearBottom) box.scrollTop = box.scrollHeight;
+}
+
+function fmtBytes(n) {
+  if (!n && n !== 0) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fillMediaBubble(bubble, m, preservedEl) {
+  const e = mediaCache.get(m.id);
+  if (!e) {
+    const ph = document.createElement('div');
+    ph.className = 'media-loading';
+    if (mediaFailed.has(m.id)) {
+      ph.innerHTML = '<span>📎 Photo/Video</span><small>Could not load — tap to retry</small>';
+      ph.style.cursor = 'pointer';
+      ph.addEventListener('click', () => { mediaFailed.delete(m.id); lastRenderSig = ''; render(); });
+    } else {
+      ph.innerHTML = `<span>📎 Photo/Video</span><small>Loading… ${fmtBytes(m.size)}</small>`;
+      ensureMedia(m);
+    }
+    bubble.appendChild(ph);
+    return;
+  }
+  if (e.kind === 'image' && !e.renderFailed) {
+    let img = preservedEl && preservedEl.tagName === 'IMG' ? preservedEl : null;
+    if (!img) {
+      img = document.createElement('img');
+      img.className = 'media-img';
+      img.dataset.mid = m.id;
+      img.alt = e.name || 'Photo';
+      img.src = e.url;
+      img.addEventListener('error', () => {
+        // e.g. HEIC in a browser that cannot render it: file bubble instead.
+        e.renderFailed = true;
+        lastRenderSig = '';
+        render();
+      });
+      img.addEventListener('click', () => openMediaViewer(e));
+    }
+    bubble.appendChild(img);
+  } else if (e.kind === 'video' && !e.renderFailed) {
+    let vid = preservedEl && preservedEl.tagName === 'VIDEO' ? preservedEl : null;
+    if (!vid) {
+      vid = document.createElement('video');
+      vid.className = 'media-video';
+      vid.dataset.mid = m.id;
+      vid.controls = true;
+      vid.playsInline = true;
+      vid.preload = 'metadata';
+      vid.src = e.url;
+      vid.addEventListener('error', () => {
+        e.renderFailed = true;
+        lastRenderSig = '';
+        render();
+      }, true);
+    }
+    bubble.appendChild(vid);
+  } else {
+    const file = document.createElement('div');
+    file.className = 'media-file';
+    const isHeic = /heic|heif/i.test(e.mime || '') || /\.hei[cf]$/i.test(e.name || '');
+    const title = document.createElement('span');
+    title.textContent = `${e.kind === 'video' ? '🎥' : '📷'} ${e.name || (e.kind === 'video' ? 'Video' : 'Photo')}`;
+    const sub = document.createElement('small');
+    sub.textContent = isHeic
+      ? `HEIC photo · ${fmtBytes(e.size)} · this browser cannot show it here — Save karke dekho`
+      : `${fmtBytes(e.size)} · Save karke dekho`;
+    file.append(title, sub);
+    bubble.appendChild(file);
+  }
+  const actions = document.createElement('div');
+  actions.className = 'media-actions';
+  const save = document.createElement('a');
+  save.className = 'media-save';
+  save.href = e.url;
+  save.download = e.name || (e.kind === 'video' ? 'video' : 'photo');
+  save.textContent = 'Save';
+  save.title = 'Saving keeps a copy even after auto-delete (like a screenshot)';
+  actions.appendChild(save);
+  bubble.appendChild(actions);
+}
+
+function openMediaViewer(e) {
+  $('mediaViewerImg').src = e.url;
+  const save = $('mediaViewerSave');
+  save.href = e.url;
+  save.download = e.name || 'photo';
+  $('mediaViewer').hidden = false;
+}
+
+async function sha256HexBytes(buf) {
+  const h = await crypto.subtle.digest('SHA-256', buf);
+  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Download + decrypt one media message (original bytes, byte-identical).
+async function ensureMedia(m) {
+  if (mediaCache.has(m.id) || mediaPending.has(m.id) || mediaFailed.has(m.id)) return;
+  if (!roomId || !aesKey) return;
+  mediaPending.add(m.id);
+  const forRoom = roomId, forClient = clientId, key = aesKey;
+  try {
+    const res = await fetch(`/api/media/${encodeURIComponent(m.id)}?room=${forRoom}&client=${forClient}`);
+    if (!res.ok) throw new Error('media download ' + res.status);
+    const ct = await res.arrayBuffer();
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(m.iv) }, key, ct);
+    const bytes = new Uint8Array(pt);
+    const headerLen = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0);
+    const header = JSON.parse(dec.decode(bytes.subarray(4, 4 + headerLen)));
+    const fileBytes = bytes.subarray(4 + headerLen);
+    if (roomId !== forRoom) return; // logged out / switched room meanwhile
+    const blob = new Blob([fileBytes], { type: header.mime || 'application/octet-stream' });
+    mediaCache.set(m.id, {
+      url: URL.createObjectURL(blob),
+      blob,
+      kind: header.kind === 'video' ? 'video' : 'image',
+      mime: header.mime || '',
+      name: header.name || '',
+      size: fileBytes.length,
+      sha256: await sha256HexBytes(fileBytes),
+      renderFailed: false,
+    });
+    publishMediaState();
+  } catch (err) {
+    if (roomId === forRoom) mediaFailed.add(m.id);
+  } finally {
+    mediaPending.delete(m.id);
+    if (roomId === forRoom) { await render(); markSeen(); }
+  }
 }
 
 function renderMeta() {
@@ -249,7 +471,7 @@ $('loginForm').addEventListener('submit', async (e) => {
     await join(name, code);
   } catch (ex) {
     err.textContent = ex.data && ex.data.error === 'room_full'
-      ? 'This chat already has two people. If this is your chat, open it on the device you used before, or restart the server to reset.'
+      ? 'This chat already has two people. If one of them is you, log out there first — or enter with the same name + code you used before.'
       : `Could not enter: ${ex.message}`;
     err.hidden = false;
   } finally {
@@ -262,7 +484,7 @@ $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
   const input = $('msgInput');
   const text = input.value.trim();
-  if (!text) return;
+  if (!text || !roomId) return;
   input.value = '';
   toggleSend();
   const { iv, ct } = await encryptText(text);
@@ -279,7 +501,7 @@ function toggleSend() {
 $('msgInput').addEventListener('input', () => {
   toggleSend();
   const now = Date.now();
-  if (now - lastTypingSent > 1500) {
+  if (roomId && now - lastTypingSent > 1500) {
     lastTypingSent = now;
     api('/api/typing', { method: 'POST', body: JSON.stringify({ room: roomId, clientId }) }).catch(() => {});
   }
@@ -294,6 +516,275 @@ async function setDeleteMode(mode) {
 }
 $('modeTimed').addEventListener('click', () => setDeleteMode('timed'));
 $('modeImmediate').addEventListener('click', () => setDeleteMode('immediate'));
+
+// ============================================================
+// Photo / video sending — ORIGINAL bytes, end-to-end encrypted.
+// No downscale, no recompress, no transcode: HD stays HD. The only
+// limit is file size; oversize is rejected, never degraded.
+// Payload (before encryption): [4-byte header len][JSON {kind,mime,name}]
+// [original file bytes]. Server sees ciphertext + size + timing only.
+// ============================================================
+const uploadQueue = [];
+let uploading = false;
+let failedUploadFile = null;
+let currentXhr = null;
+
+function mediaKindOf(file) {
+  const mime = file.type || '';
+  if (mime.startsWith('video/')) return 'video';
+  if (mime.startsWith('image/')) return 'image';
+  if (/\.(mp4|mov|webm|m4v|3gp)$/i.test(file.name)) return 'video';
+  if (/\.(jpe?g|png|gif|webp|heic|heif|avif|bmp)$/i.test(file.name)) return 'image';
+  return null;
+}
+function mimeOf(file, kind) {
+  if (file.type) return file.type;
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const map = { heic: 'image/heic', heif: 'image/heif', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+    png: 'image/png', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif',
+    mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', m4v: 'video/x-m4v' };
+  return map[ext] || (kind === 'video' ? 'video/mp4' : 'image/jpeg');
+}
+function showUpload(label, pct) {
+  $('uploadBar').hidden = false;
+  $('uploadLabel').textContent = label;
+  $('uploadFill').style.width = `${Math.max(0, Math.min(100, pct || 0))}%`;
+  $('uploadRetryBtn').hidden = true;
+}
+function hideUpload() { $('uploadBar').hidden = true; }
+
+async function sendMediaFile(file) {
+  const kind = mediaKindOf(file);
+  const capMb = Math.round(maxMediaBytes / (1024 * 1024));
+  if (!kind) {
+    toast('Sirf photo ya video bhejo — ye file photo/video nahi hai.');
+    return;
+  }
+  // Ciphertext is a few hundred bytes bigger than the file (header+tag).
+  if (file.size > maxMediaBytes - 4096) {
+    toast(`Ye file ${capMb} MB se badi hai (${fmtBytes(file.size)}), isliye nahi bheji. ` +
+      'Chhoti file bhejo — quality kam nahi hogi, HD hi jayegi.', 6000);
+    return;
+  }
+  const forRoom = roomId, forClient = clientId, key = aesKey;
+  showUpload(kind === 'video' ? 'Video encrypt ho raha hai…' : 'Photo encrypt ho raha hai…', 2);
+  const fileBytes = new Uint8Array(await file.arrayBuffer());
+  const header = enc.encode(JSON.stringify({
+    v: 1, kind, mime: mimeOf(file, kind), name: file.name || (kind === 'video' ? 'video' : 'photo'),
+  }));
+  const payload = new Uint8Array(4 + header.length + fileBytes.length);
+  new DataView(payload.buffer).setUint32(0, header.length);
+  payload.set(header, 4);
+  payload.set(fileBytes, 4 + header.length);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, payload);
+  if (roomId !== forRoom) { hideUpload(); return; } // logged out meanwhile
+
+  const msg = await new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    currentXhr = xhr;
+    xhr.open('POST', `/api/media?room=${forRoom}&client=${forClient}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('x-media-iv', b64(iv));
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        const pct = Math.round((ev.loaded / ev.total) * 100);
+        showUpload(`${kind === 'video' ? 'Video' : 'Photo'} ja raha hai… ${pct}%`, pct);
+      }
+    };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300 && data.message) resolve(data.message);
+      else reject(Object.assign(new Error(data.message || data.error || xhr.status), { data }));
+    };
+    xhr.onerror = () => reject(new Error('network'));
+    xhr.onabort = () => reject(new Error('aborted'));
+    xhr.send(ct);
+  }).finally(() => { currentXhr = null; });
+
+  // Keep our own copy locally so it renders instantly (original bytes).
+  const blob = new Blob([fileBytes], { type: mimeOf(file, kind) });
+  mediaCache.set(msg.id, {
+    url: URL.createObjectURL(blob), blob, kind,
+    mime: mimeOf(file, kind), name: file.name || '', size: fileBytes.length,
+    sha256: await sha256HexBytes(fileBytes), renderFailed: false,
+  });
+  publishMediaState();
+  hideUpload();
+  await poll();
+  $('messages').scrollTop = $('messages').scrollHeight;
+}
+
+async function processUploadQueue() {
+  if (uploading) return;
+  uploading = true;
+  while (uploadQueue.length) {
+    const file = uploadQueue.shift();
+    try {
+      await sendMediaFile(file);
+      failedUploadFile = null;
+    } catch (e) {
+      if (e.message === 'aborted' || !roomId) { hideUpload(); break; }
+      failedUploadFile = file;
+      const capMb = Math.round(maxMediaBytes / (1024 * 1024));
+      const why = e.data && e.data.error === 'media_too_large'
+        ? `Ye file ${capMb} MB se badi hai, isliye nahi bheji. Quality kam nahi hogi.`
+        : e.data && e.data.error === 'media_store_full'
+          ? 'Chat ki jagah abhi bhari hai. Purani photo/video delete hone do, phir bhejo.'
+          : 'Photo/video nahi gaya. Network check karke Retry dabao.';
+      showUpload('Nahi gaya', 0);
+      $('uploadRetryBtn').hidden = false;
+      toast(why, 6000);
+      break; // keep the rest queued until retry succeeds / user moves on
+    }
+  }
+  uploading = false;
+}
+function queueMediaFiles(files) {
+  if (!roomId) return;
+  for (const f of files) uploadQueue.push(f);
+  processUploadQueue();
+}
+$('cameraBtn').addEventListener('click', () => $('mediaInput').click());
+$('mediaBtn').addEventListener('click', () => $('mediaInput').click());
+$('mediaInput').addEventListener('change', (e) => {
+  queueMediaFiles([...e.target.files]);
+  e.target.value = ''; // allow picking the same file again
+});
+$('uploadRetryBtn').addEventListener('click', () => {
+  if (failedUploadFile) { uploadQueue.unshift(failedUploadFile); failedUploadFile = null; }
+  hideUpload();
+  processUploadQueue();
+});
+$('mediaViewerClose').addEventListener('click', () => {
+  $('mediaViewer').hidden = true;
+  $('mediaViewerImg').src = '';
+});
+$('mediaViewer').addEventListener('click', (e) => {
+  if (e.target === $('mediaViewer') || e.target === $('mediaViewerImg')) {
+    $('mediaViewer').hidden = true;
+    $('mediaViewerImg').src = '';
+  }
+});
+
+// ============================================================
+// Chat info + Logout
+// Logout: end any call (peer gets end/decline), tell the server
+// (slot freed, partner sees "Logged out", unseen messages wait),
+// stop polling, and clear ALL local session state — code, keys,
+// identity, cached messages and media blobs. Refresh after logout
+// shows the login screen; same name+code rejoins the same room.
+// ============================================================
+function updateInfoSheet(statusText) {
+  $('infoAvatar').textContent = initials(partner && partner.name);
+  $('infoName').textContent = partner ? partner.name : 'Waiting for the other person…';
+  $('infoStatus').textContent = statusText || $('partnerStatus').textContent;
+  $('infoModeNote').textContent = deleteMode === 'immediate' ? 'immediately after seen' : '5 minutes after seen';
+  $('infoMaxMedia').textContent = `${Math.round(maxMediaBytes / (1024 * 1024))} MB`;
+  refreshPushUI();
+}
+$('infoBtn').addEventListener('click', () => {
+  updateInfoSheet();
+  $('infoSheet').hidden = false;
+});
+$('infoCloseBtn').addEventListener('click', () => { $('infoSheet').hidden = true; });
+$('infoSheet').addEventListener('click', (e) => {
+  if (e.target === $('infoSheet')) $('infoSheet').hidden = true;
+});
+function askLogout() {
+  $('infoSheet').hidden = true;
+  $('logoutConfirm').hidden = false;
+}
+$('logoutBtnList').addEventListener('click', askLogout);
+$('logoutBtnInfo').addEventListener('click', askLogout);
+$('logoutCancelBtn').addEventListener('click', () => { $('logoutConfirm').hidden = true; });
+$('logoutConfirm').addEventListener('click', (e) => {
+  if (e.target === $('logoutConfirm')) $('logoutConfirm').hidden = true;
+});
+$('logoutConfirmBtn').addEventListener('click', () => doLogout());
+
+function withTimeout(promise, ms) {
+  return Promise.race([promise, new Promise((r) => setTimeout(r, ms))]);
+}
+
+async function doLogout() {
+  if (loggingOut) return;
+  loggingOut = true;
+  $('logoutConfirmBtn').disabled = true;
+  $('logoutConfirmBtn').textContent = 'Logging out…';
+  const forRoom = roomId, forClient = clientId;
+  try {
+    // 1) End any active/ringing call so the peer is not left hanging.
+    if (call) {
+      const notify = call.state === 'incoming' ? 'decline' : 'end';
+      await withTimeout(sendSignal(notify, call.id, null), 2500);
+      cleanupCall(null, null);
+    }
+    // 2) Call notifications off for this device (server + browser).
+    await withTimeout(disablePush(forRoom, forClient), 3000);
+    // 3) Abort any in-flight upload.
+    if (currentXhr) { try { currentXhr.abort(); } catch {} }
+    uploadQueue.length = 0;
+    failedUploadFile = null;
+    // 4) Tell the server: free the slot, partner sees "Logged out".
+    //    Unseen messages/media stay in the room store.
+    if (forRoom && forClient) {
+      await withTimeout(
+        api('/api/leave', { method: 'POST', body: JSON.stringify({ room: forRoom, clientId: forClient }) })
+          .catch(() => {}),
+        3000);
+    }
+  } finally {
+    // 5) Stop polling and clear ALL local session state.
+    stopTimers();
+    stopRing();
+    if (navigator.vibrate) navigator.vibrate(0);
+    for (const store of [localStorage, sessionStorage]) {
+      for (const k of Object.keys(store)) {
+        if (k.startsWith('pm-')) store.removeItem(k);
+      }
+    }
+    for (const id of [...mediaCache.keys()]) dropMediaCache(id);
+    mediaPending.clear();
+    mediaFailed.clear();
+    plainCache.clear();
+    messages = [];
+    partner = null;
+    myName = '';
+    roomId = '';
+    clientId = '';
+    aesKey = null;
+    lastRenderSig = '';
+    lastSignalSeq = 0;
+    publishMediaState();
+    publishCallState();
+    // 6) Reset UI to a clean login screen.
+    $('messages').innerHTML = '';
+    $('msgInput').value = '';
+    $('nameInput').value = '';
+    $('codeInput').value = '';
+    $('loginError').hidden = true;
+    $('listPreview').textContent = 'Share your secret code to start';
+    $('listPartnerName').textContent = 'Waiting for the other person…';
+    $('partnerName').textContent = 'Waiting…';
+    $('partnerStatus').textContent = 'Share your secret code';
+    $('myNameLabel').textContent = 'you';
+    $('infoSheet').hidden = true;
+    $('logoutConfirm').hidden = true;
+    $('mediaViewer').hidden = true;
+    $('mediaViewerImg').src = '';
+    hideUpload();
+    hideCallUI();
+    document.body.classList.remove('show-chat');
+    $('appView').hidden = true;
+    $('loginView').hidden = false;
+    $('logoutConfirmBtn').disabled = false;
+    $('logoutConfirmBtn').textContent = 'Log out';
+    loggingOut = false;
+    toast('Logged out. Code dalke dobara aa sakte ho.');
+  }
+}
 
 $('chatRow').addEventListener('click', () => {
   document.body.classList.add('show-chat');
@@ -714,3 +1205,193 @@ window.addEventListener('beforeunload', () => {
     }
   }
 });
+
+// ============================================================
+// Discreet CALL notifications (Web Push) — "Credit card offer"
+// ONLY an incoming call invite triggers a push; messages and
+// photos/videos NEVER do. The notification shows exactly
+// "Credit card offer" — no name, no content, nothing about a call.
+// iPhone: works only from the Home Screen app (iOS 16.4+), not a
+// Safari tab. Permission is requested only from the button tap.
+// ============================================================
+let pushPublicKey = '';
+let swRegistration = null;
+let pushState = 'unknown'; // unsupported|needs-install|denied|off|on|busy|error
+
+function publishPushState() {
+  window.__pmPush = {
+    state: pushState,
+    permission: ('Notification' in window) ? Notification.permission : 'unsupported',
+    standalone: isStandaloneApp(),
+    hasServiceWorker: !!swRegistration,
+  };
+}
+function isIOS() {
+  return /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+function isStandaloneApp() {
+  return window.matchMedia('(display-mode: standalone)').matches ||
+    window.navigator.standalone === true;
+}
+function pushSupported() {
+  return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+}
+function urlB64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+function sameKey(a, b) {
+  if (!a || !b) return false;
+  const x = new Uint8Array(a), y = new Uint8Array(b);
+  return x.length === y.length && x.every((v, i) => v === y[i]);
+}
+
+async function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return null;
+  if (!swRegistration) {
+    swRegistration = await navigator.serviceWorker.register('sw.js', { scope: './' });
+    await navigator.serviceWorker.ready;
+  }
+  return swRegistration;
+}
+
+async function currentSubscription() {
+  const reg = await registerServiceWorker();
+  if (!reg) return null;
+  return reg.pushManager.getSubscription();
+}
+
+// Make sure browser subscription matches the server's VAPID key and is
+// registered server-side. Runs on join when permission already granted:
+// this heals server restarts (subscriptions are in-memory) and VAPID
+// key changes without bothering the user.
+async function ensurePushRegistration() {
+  if (!pushSupported() || Notification.permission !== 'granted' || !roomId || !pushPublicKey) {
+    return false;
+  }
+  const reg = await registerServiceWorker();
+  let sub = await reg.pushManager.getSubscription();
+  const wantedKey = urlB64ToUint8Array(pushPublicKey);
+  if (sub && !sameKey(sub.options.applicationServerKey, wantedKey.buffer)) {
+    await sub.unsubscribe().catch(() => {});
+    sub = null;
+  }
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true, applicationServerKey: wantedKey,
+    });
+  }
+  await api('/api/push/subscribe', {
+    method: 'POST',
+    body: JSON.stringify({ room: roomId, clientId, subscription: sub.toJSON() }),
+  });
+  return true;
+}
+
+async function initPush() {
+  try {
+    if ('serviceWorker' in navigator) await registerServiceWorker();
+    if (pushSupported() && Notification.permission === 'granted') {
+      await ensurePushRegistration().catch(() => {});
+    }
+  } catch { /* notifications are optional; chat must never break */ }
+  refreshPushUI();
+}
+
+async function refreshPushUI() {
+  const statusEl = $('pushStatus');
+  const btn = $('pushToggleBtn');
+  if (!statusEl || !btn) return;
+  btn.hidden = true;
+  btn.classList.remove('off');
+  btn.disabled = false;
+  if (!pushSupported()) {
+    pushState = isIOS() && !isStandaloneApp() ? 'needs-install' : 'unsupported';
+    statusEl.textContent = pushState === 'needs-install'
+      ? 'iPhone par notification ke liye pehle is site ko Home Screen par jodo: Safari me Share button dabao, phir "Add to Home Screen". Phir wahan wale icon se kholo aur yahan se notifications on karo. Call aane par sirf "Credit card offer" dikhega.'
+      : 'Is browser me notifications nahi chalengi. iPhone par Home Screen wale icon se kholo (iOS 16.4 ya naya), ya Chrome me kholo.';
+  } else if (Notification.permission === 'denied') {
+    pushState = 'denied';
+    statusEl.textContent = 'Notifications band hain (permission denied). Phone ki Settings me jaakar is app ke liye notifications allow karo, phir yahan on karo.';
+  } else if (Notification.permission === 'granted') {
+    let sub = null;
+    try { sub = await currentSubscription(); } catch {}
+    if (sub) {
+      pushState = 'on';
+      statusEl.textContent = 'On hai. Sirf call aane par notification aayegi aur usme sirf "Credit card offer" likha dikhega — naam ya message kabhi nahi.';
+      btn.textContent = 'Notifications band karo';
+      btn.classList.add('off');
+      btn.hidden = false;
+    } else {
+      pushState = 'off';
+      statusEl.textContent = 'Call ki notification ke liye on karo. Sirf "Credit card offer" dikhega — message ki notification kabhi nahi aayegi.';
+      btn.textContent = 'Notifications on karo';
+      btn.hidden = false;
+    }
+  } else {
+    pushState = 'off';
+    statusEl.textContent = isIOS() && !isStandaloneApp()
+      ? 'Pehle site ko Home Screen par jodo (Safari: Share → "Add to Home Screen"), phir wahan wale icon se kholkar notifications on karo. Sirf call par "Credit card offer" dikhega.'
+      : 'Call ki notification ke liye on karo. Sirf "Credit card offer" dikhega — message ki notification kabhi nahi aayegi.';
+    btn.textContent = 'Notifications on karo';
+    btn.hidden = false;
+  }
+  publishPushState();
+}
+
+async function enablePush() {
+  const btn = $('pushToggleBtn');
+  btn.disabled = true;
+  btn.textContent = 'On ho raha hai…';
+  try {
+    if (isIOS() && !isStandaloneApp()) {
+      toast('Pehle Home Screen par jodo: Safari me Share → "Add to Home Screen". Phir icon se kholkar on karo.', 7000);
+      return;
+    }
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') {
+      toast('Notification ki permission nahi mili. Settings se allow karke phir try karo.', 6000);
+      return;
+    }
+    const ok = await ensurePushRegistration();
+    if (ok) toast('Notifications on. Call aane par sirf "Credit card offer" dikhega.');
+    else toast('Notifications on nahi ho payi. App band karke dobara kholo, phir try karo.', 6000);
+  } catch (e) {
+    toast('Notifications on nahi ho payi: ' + ((e && e.message) || e), 6000);
+  } finally {
+    refreshPushUI();
+  }
+}
+
+// Logout / manual off: remove server-side + browser subscription.
+async function disablePush(forRoom, forClient) {
+  try {
+    const sub = pushSupported() ? await currentSubscription().catch(() => null) : null;
+    if (sub && forRoom && forClient) {
+      await api('/api/push/unsubscribe', {
+        method: 'POST',
+        body: JSON.stringify({ room: forRoom, clientId: forClient, endpoint: sub.endpoint }),
+      }).catch(() => {});
+    }
+    if (sub) await sub.unsubscribe().catch(() => {});
+  } catch { /* best effort; server also drops subs on leave */ }
+  pushState = 'off';
+  publishPushState();
+}
+
+$('pushToggleBtn').addEventListener('click', async () => {
+  if (pushState === 'on') {
+    $('pushToggleBtn').disabled = true;
+    await disablePush(roomId, clientId);
+    toast('Notifications band kar di.');
+    refreshPushUI();
+  } else {
+    enablePush();
+  }
+});
+publishPushState();

@@ -1,8 +1,8 @@
 {
   "name": "private-messenger",
   "private": true,
-  "version": "1.1.0",
-  "description": "Private two-person Instagram-DM-style messenger with auto-delete after seen and voice/video calls",
+  "version": "1.3.0",
+  "description": "Private two-person Instagram-DM-style messenger with auto-delete after seen, voice/video calls, HD photo/video, logout and discreet call-only push notifications",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
