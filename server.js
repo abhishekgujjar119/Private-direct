@@ -8,6 +8,13 @@
 //  - A room holds at most 2 members. A third distinct device is rejected.
 //  - A message is deleted from the server store DELETE_AFTER_SEEN_MS
 //    (default 5 minutes) after the other person has seen it.
+//  - Voice/video calls are WebRTC peer-to-peer. This server only relays
+//    short-lived signaling (invite/accept/decline/end/busy + SDP/ICE) between
+//    the two room members; it never sees or stores call audio/video, and it
+//    does not log signaling payloads. Signals expire after 60 seconds.
+//    Note: SDP/ICE inherently reveal each peer's IP address to the other
+//    peer — that is normal for WebRTC and cannot be hidden without a TURN
+//    relay (none is configured; free public STUN only).
 //  - Everything is in memory: restarting the server wipes all rooms/messages.
 'use strict';
 const http = require('http');
@@ -26,15 +33,18 @@ const PUBLIC_DIR = fs.existsSync(path.join(__dirname, 'public', 'index.html'))
   : __dirname;
 const MAX_MEMBERS = 2;
 const TOMBSTONE_KEEP_MS = 10 * 60 * 1000;
+const SIGNAL_KEEP_MS = 60 * 1000; // call signaling relay only; then gone
+const SIGNAL_TYPES = new Set(['invite', 'accept', 'decline', 'end', 'busy', 'offer', 'answer', 'ice']);
 
 // roomId -> { members: Map(clientId -> {name,lastSeen,typingUntil}),
 //             messages: [ {id,sender,iv,ct,ts,seenAt,deleteAt} ],
-//             tombstones: [ {id,at} ] }
+//             tombstones: [ {id,at} ],
+//             signals: [ {seq,from,callId,type,payload,ts} ], signalSeq }
 const rooms = new Map();
 
 function getRoom(roomId) {
   if (!rooms.has(roomId)) {
-    rooms.set(roomId, { members: new Map(), messages: [], tombstones: [], deleteMode: 'timed' }); // 'timed'=5min after seen, 'immediate'=right after seen
+    rooms.set(roomId, { members: new Map(), messages: [], tombstones: [], deleteMode: 'timed', signals: [], signalSeq: 0 }); // 'timed'=5min after seen, 'immediate'=right after seen
   }
   return rooms.get(roomId);
 }
@@ -56,6 +66,7 @@ setInterval(() => {
       console.log(`[${new Date(now).toISOString()}] sweeper deleted ${before - room.messages.length} message(s)`);
     }
     room.tombstones = room.tombstones.filter((t) => now - t.at < TOMBSTONE_KEEP_MS);
+    room.signals = room.signals.filter((s) => now - s.ts < SIGNAL_KEEP_MS);
   }
 }, 500);
 
@@ -115,7 +126,7 @@ const server = http.createServer(async (req, res) => {
       }
       room.members.set(clientId, { name: String(name).slice(0, 40), lastSeen: Date.now(), typingUntil: 0 });
       console.log(`[${new Date().toISOString()}] join room=${roomId.slice(0, 8)}… members=${room.members.size}`);
-      return sendJson(res, 200, { ok: true, members: membersList(room), deleteAfterSeenMs: DELETE_AFTER_SEEN_MS, deleteMode: room.deleteMode, immediateDeleteMs: IMMEDIATE_DELETE_MS });
+      return sendJson(res, 200, { ok: true, members: membersList(room), deleteAfterSeenMs: DELETE_AFTER_SEEN_MS, deleteMode: room.deleteMode, immediateDeleteMs: IMMEDIATE_DELETE_MS, signalSeq: room.signalSeq });
     }
 
     if (p === '/api/state' && req.method === 'GET') {
@@ -131,6 +142,7 @@ const server = http.createServer(async (req, res) => {
         members: membersList(room),
         messages: room.messages,
         deletedIds: room.tombstones.map((t) => t.id),
+        signalSeq: room.signalSeq,
       });
     }
 
@@ -186,6 +198,43 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
+    // ---- Call signaling relay (WebRTC) ----
+    // Relay only, room-scoped, members only. Payloads (SDP/ICE) are passed
+    // through untouched, kept <=60s for polling delivery, never logged.
+    if (p === '/api/signal' && req.method === 'POST') {
+      const { room: roomId, clientId, callId, type, payload } = await readBody(req);
+      const room = requireMember(req, res, roomId, clientId);
+      if (!room) return;
+      if (!callId || !SIGNAL_TYPES.has(type)) return sendJson(res, 400, { error: 'bad_signal' });
+      const now = Date.now();
+      room.signals = room.signals.filter((s) => now - s.ts < SIGNAL_KEEP_MS);
+      const signal = {
+        seq: ++room.signalSeq,
+        from: clientId,
+        callId: String(callId).slice(0, 64),
+        type,
+        payload: payload === undefined ? null : payload,
+        ts: now,
+      };
+      room.signals.push(signal);
+      if (room.signals.length > 300) room.signals = room.signals.slice(-300);
+      // Log type only — never the SDP/ICE payload.
+      console.log(`[${new Date(now).toISOString()}] signal type=${type} room=${roomId.slice(0, 8)}… seq=${signal.seq}`);
+      return sendJson(res, 200, { ok: true, seq: signal.seq });
+    }
+
+    if (p === '/api/signals' && req.method === 'GET') {
+      const roomId = url.searchParams.get('room');
+      const clientId = url.searchParams.get('client');
+      const after = parseInt(url.searchParams.get('after') || '0', 10) || 0;
+      const room = requireMember(req, res, roomId, clientId);
+      if (!room) return;
+      const now = Date.now();
+      const signals = room.signals.filter(
+        (s) => s.seq > after && s.from !== clientId && now - s.ts < SIGNAL_KEEP_MS);
+      return sendJson(res, 200, { serverTime: now, signalSeq: room.signalSeq, signals });
+    }
+
     if (p === '/api/debug/store' && req.method === 'GET') {
       if (!ALLOW_DEBUG) return sendJson(res, 404, { error: 'not_found' });
       const roomId = url.searchParams.get('room');
@@ -194,6 +243,7 @@ const server = http.createServer(async (req, res) => {
         roomExists: !!room,
         memberCount: room ? room.members.size : 0,
         messages: room ? room.messages : [],
+        signalCount: room ? room.signals.length : 0, // count only, never payloads
       });
     }
 
